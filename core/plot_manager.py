@@ -447,6 +447,47 @@ def create_relation_scatter_plot(x, y, xlabel, ylabel, r=None):
     return fig
 
 
+def create_lag_correlation_plot(lags, rs, ns, title, xlabel):
+    """Bars of correlation r per day-lag, with an approximate 95% significance band.
+
+    `rs` may hold NaN for lags without enough overlapping days; those bars are left out.
+    The band is +/- 1.96 / sqrt(n), the usual white-noise limit for a correlation.
+    """
+    fig, ax = _setup_base_chart(title, xlabel=xlabel, ylabel="Correlation (r)")
+    ax.title.set_fontsize(10)
+    ax.xaxis.label.set_fontsize(9)
+    ax.yaxis.label.set_fontsize(9)
+    ax.tick_params(labelsize=8)
+
+    lags = np.asarray(lags)
+    rs = np.asarray(rs, dtype=float)
+    ns = np.asarray(ns, dtype=float)
+    ok = np.isfinite(rs)
+    if not ok.any():
+        ax.text(0.5, 0.5, "Not enough overlapping data to plot",
+                horizontalalignment='center', verticalalignment='center',
+                transform=ax.transAxes, color=TEXT_COLOR)
+        return fig
+
+    colors = [SEA_GREEN if r >= 0 else '#E06666' for r in rs[ok]]
+    ax.bar(lags[ok], rs[ok], color=colors, width=0.7)
+    ax.axhline(0, color=TEXT_COLOR, linewidth=0.8)
+    band = 1.96 / np.sqrt(max(np.median(ns[ok]), 1))
+    ax.axhline(band, color=GOLD, linestyle='--', linewidth=1, alpha=0.8)
+    ax.axhline(-band, color=GOLD, linestyle='--', linewidth=1, alpha=0.8)
+    if (lags < 0).any():
+        ax.axvline(0, color=TEXT_COLOR, linewidth=0.6, alpha=0.4)
+    ax.set_xticks(lags)
+    lim = max(0.3, float(np.nanmax(np.abs(rs))) * 1.15, band * 1.3)
+    ax.set_ylim(-min(lim, 1.05), min(lim, 1.05))
+
+    best = int(np.nanargmax(np.abs(np.where(ok, rs, np.nan))))
+    ax.text(0.02, 0.97, f"strongest: r = {rs[best]:+.2f} at {lags[best]:+d} d   n ≈ {int(np.median(ns[ok]))}",
+            transform=ax.transAxes, ha='left', va='top', fontsize=9, color=TEXT_COLOR,
+            bbox=dict(boxstyle='round,pad=0.25', facecolor=BG_COLOR, edgecolor='none', alpha=0.8))
+    return fig
+
+
 def create_trends_chart(df, time_range):
     """Study minutes per day alongside the sleep that came *before* that day.
 

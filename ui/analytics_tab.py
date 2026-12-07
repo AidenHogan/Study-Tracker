@@ -38,6 +38,8 @@ class AnalyticsTab(ctk.CTkFrame):
         self.event_window = ctk.IntVar(value=2)
         self.ccf_max_lag = ctk.IntVar(value=7)
         self.category_filter = ctk.StringVar(value="All Time")
+        self.relation_chart_type = ctk.StringVar(value="Scatter")
+        self.relation_adjustment = ctk.StringVar(value="None")
 
         # --- UI Setup ---
         self.grid_columnconfigure(0, weight=1)
@@ -161,6 +163,19 @@ class AnalyticsTab(ctk.CTkFrame):
         self.exploratory_controls.grid(row=1, column=0, columnspan=4, sticky="ew", pady=(8,0))
         # Hide by default; only show on page 4 (index 3)
         self.exploratory_controls.grid_remove()
+
+        # --- Page 6 (Relations) controls ---
+        self.relations_controls_frame = ctk.CTkFrame(footer_frame, fg_color="transparent")
+        self.relations_controls_frame.grid(row=0, column=3, padx=(20, 0))
+        ctk.CTkLabel(self.relations_controls_frame, text="Chart:").pack(side="left", padx=(0, 5))
+        ctk.CTkComboBox(self.relations_controls_frame, values=self.RELATION_CHART_TYPES,
+                        variable=self.relation_chart_type, state="readonly", width=170,
+                        command=lambda v: self.update_charts()).pack(side="left")
+        ctk.CTkLabel(self.relations_controls_frame, text="Time adjustment:").pack(side="left", padx=(15, 5))
+        ctk.CTkComboBox(self.relations_controls_frame, values=self.RELATION_ADJUSTMENTS,
+                        variable=self.relation_adjustment, state="readonly", width=170,
+                        command=lambda v: self.update_charts()).pack(side="left")
+        self.relations_controls_frame.grid_remove()
 
     def refresh_category_combobox(self):
         """Re-read categories so ones added/deleted in the tag manager show up without a restart."""
@@ -347,6 +362,10 @@ class AnalyticsTab(ctk.CTkFrame):
         else:
             self.analysis_controls_frame.grid_remove()
             self.exploratory_controls.grid_remove()
+        if self.page == 5:
+            self.relations_controls_frame.grid()
+        else:
+            self.relations_controls_frame.grid_remove()
 
         # Build SQL Params
         selected_category = self.category_filter.get()
@@ -374,7 +393,9 @@ class AnalyticsTab(ctk.CTkFrame):
         evt_win = self.event_window.get()
         ccf_lag = self.ccf_max_lag.get()
         an_method = self.analysis_method.get()
-        
+        rel_chart = self.relation_chart_type.get()
+        rel_adjust = self.relation_adjustment.get()
+
         def bg_worker():
             result = {'payload': None, 'kind': 'error', 'conf': None}
             try:
@@ -419,7 +440,8 @@ class AnalyticsTab(ctk.CTkFrame):
                     result['payload'] = self._prepare_aw_page(start_date, end_date, where_clause, params)
                 elif page == 5:
                     result['kind'] = 'relations'
-                    result['payload'] = self._prepare_relations_page(start_date, end_date, where_clause, params)
+                    result['payload'] = self._prepare_relations_page(start_date, end_date, where_clause, params,
+                                                                    chart_type=rel_chart, adjustment=rel_adjust)
 
             except Exception as e:
                 result['error'] = str(e)
@@ -771,9 +793,17 @@ class AnalyticsTab(ctk.CTkFrame):
     RELATION_MIN_POINTS = 3
     RELATION_MAX_PLOTS = 120
 
-    def _prepare_relations_page(self, start_date, end_date, where_clause, params):
-        """Build every scatter pair worth showing. Runs in the background thread."""
-        import numpy as np
+    RELATION_CHART_TYPES = ["Scatter", "Lagged Correlation", "Autocorrelation"]
+    RELATION_ADJUSTMENTS = ["None", "Remove Slow Trends", "Day-to-Day Change"]
+    RELATION_MAX_LAG = 7          # days either side for lagged correlation
+    RELATION_ACF_LAGS = 14        # days for autocorrelation
+    RELATION_LAG_MIN_POINTS = 10  # overlapping days needed before a lag's r is shown
+
+    def _relation_series(self, start_date, end_date, where_clause, params, adjustment):
+        """Daily series for every usable metric, after the chosen time adjustment.
+
+        Every series shares one complete daily index, so shift(k) moves exactly k days.
+        """
         df = correlation_engine.prepare_daily_features(start_date, end_date, where_clause, params)
         for src, dst in (('deep_sleep_seconds', 'deep_sleep_hours'), ('rem_sleep_seconds', 'rem_sleep_hours')):
             if src in df.columns:
@@ -784,14 +814,55 @@ class AnalyticsTab(ctk.CTkFrame):
             if col.startswith('factor_'):
                 features.append((col, col[len('factor_'):].replace('_', ' ').title()))
 
-        # Keep only columns with enough values that actually vary (a constant has no relation).
         usable = []
         for col, label in features:
             if col not in df.columns:
                 continue
-            s = pd.to_numeric(df[col], errors='coerce')
+            s = pd.to_numeric(df[col], errors='coerce').astype(float)
+            if adjustment == "Remove Slow Trends":
+                # Deviation from the surrounding two weeks: removes semester-long drifts and
+                # seasons, keeps the day-to-day ups and downs.
+                s = s - s.rolling(15, center=True, min_periods=5).mean()
+            elif adjustment == "Day-to-Day Change":
+                s = s.diff()
+            # Keep only columns with enough values that actually vary (a constant has no relation).
             if s.notna().sum() >= self.RELATION_MIN_POINTS and s.nunique(dropna=True) > 1:
                 usable.append((col, label, s))
+        return usable
+
+    @staticmethod
+    def _corr_at_lag(x, y, lag):
+        """Pearson r between x `lag` days earlier and y today, with the number of days used."""
+        import numpy as np
+        xs = x.shift(lag)
+        mask = xs.notna() & y.notna()
+        n = int(mask.sum())
+        if n < 3:
+            return float('nan'), n
+        a, b = xs[mask].to_numpy(), y[mask].to_numpy()
+        if a.std() == 0 or b.std() == 0:
+            return float('nan'), n
+        return float(np.corrcoef(a, b)[0, 1]), n
+
+    def _prepare_relations_page(self, start_date, end_date, where_clause, params,
+                                chart_type="Scatter", adjustment="None"):
+        """Build every chart worth showing for the chosen chart type. Runs in the background thread."""
+        import numpy as np
+        usable = self._relation_series(start_date, end_date, where_clause, params, adjustment)
+        result = {'chart_type': chart_type, 'adjustment': adjustment, 'hidden': 0}
+
+        if chart_type == "Autocorrelation":
+            items = []
+            for col, label, s in usable:
+                lags = list(range(1, self.RELATION_ACF_LAGS + 1))
+                rs, ns = zip(*(self._corr_at_lag(s, s, k) for k in lags))
+                rs = [r if n >= self.RELATION_LAG_MIN_POINTS else float('nan') for r, n in zip(rs, ns)]
+                if all(not np.isfinite(r) for r in rs):
+                    continue
+                items.append({'kind': 'acf', 'lags': lags, 'rs': rs, 'ns': ns, 'label': label})
+            result['sections'] = [('Autocorrelation: how much each metric carries over to later days', items)]
+            result['total'] = len(items)
+            return result
 
         study_pairs, other_pairs = [], []
         hidden = 0
@@ -804,30 +875,65 @@ class AnalyticsTab(ctk.CTkFrame):
                 if x_col.startswith('factor_') and y_col.startswith('factor_'):
                     hidden += 1
                     continue
-                both = pd.concat([xs, ys], axis=1, keys=['x', 'y']).dropna()
-                if len(both) < self.RELATION_MIN_POINTS or both['x'].nunique() < 2 or both['y'].nunique() < 2:
-                    continue
-                r = float(np.corrcoef(both['x'], both['y'])[0, 1])
-                pair = {'x': both['x'].to_numpy(), 'y': both['y'].to_numpy(),
-                        'xlabel': x_label, 'ylabel': y_label, 'r': r}
+                if chart_type == "Lagged Correlation":
+                    lags = list(range(-self.RELATION_MAX_LAG, self.RELATION_MAX_LAG + 1))
+                    rs, ns = zip(*(self._corr_at_lag(xs, ys, k) for k in lags))
+                    rs = [r if n >= self.RELATION_LAG_MIN_POINTS else float('nan') for r, n in zip(rs, ns)]
+                    finite = [abs(r) for r in rs if np.isfinite(r)]
+                    if not finite:
+                        continue
+                    item = {'kind': 'ccf', 'lags': lags, 'rs': rs, 'ns': ns,
+                            'xlabel': x_label, 'ylabel': y_label, 'score': max(finite)}
+                else:
+                    both = pd.concat([xs, ys], axis=1, keys=['x', 'y']).dropna()
+                    if len(both) < self.RELATION_MIN_POINTS or both['x'].nunique() < 2 or both['y'].nunique() < 2:
+                        continue
+                    r = float(np.corrcoef(both['x'], both['y'])[0, 1])
+                    item = {'kind': 'scatter', 'x': both['x'].to_numpy(), 'y': both['y'].to_numpy(),
+                            'xlabel': x_label, 'ylabel': y_label, 'r': r,
+                            'score': abs(r) if np.isfinite(r) else 0}
                 # Study minutes is always first in the feature list, so it lands on the y axis.
-                (study_pairs if y_col == 'total_study_minutes' else other_pairs).append(pair)
+                (study_pairs if y_col == 'total_study_minutes' else other_pairs).append(item)
 
-        key = lambda p: -abs(p['r']) if np.isfinite(p['r']) else 0
-        study_pairs.sort(key=key)
-        other_pairs.sort(key=key)
-        total = len(study_pairs) + len(other_pairs)
+        study_pairs.sort(key=lambda p: -p['score'])
+        other_pairs.sort(key=lambda p: -p['score'])
+        result['total'] = len(study_pairs) + len(other_pairs)
         other_pairs = other_pairs[:max(0, self.RELATION_MAX_PLOTS - len(study_pairs))]
-        return {'sections': [('Study Time vs. Health & Activity', study_pairs),
-                             ('Health & Activity Relations', other_pairs)],
-                'total': total, 'hidden': hidden}
+        result['sections'] = [('Study Time vs. Health & Activity', study_pairs),
+                              ('Health & Activity Relations', other_pairs)]
+        result['hidden'] = hidden
+        return result
+
+    def _relations_note(self, results, shown):
+        chart_type = results.get('chart_type', 'Scatter')
+        total = results.get('total', shown)
+        if chart_type == "Lagged Correlation":
+            note = (f"r between the first metric today and the second metric k days earlier "
+                    f"(k > 0: the second metric comes first; k < 0: it comes after). "
+                    f"Dashed lines = roughly significant (95%). Sorted by the strongest lag. "
+                    f"Showing {shown} of {total}.")
+        elif chart_type == "Autocorrelation":
+            note = ("r between a metric today and the same metric k days earlier. Slowly fading bars mean "
+                    "the metric drifts over days, which can create lagged correlations by itself: "
+                    "use a time adjustment to check them. Dashed lines = roughly significant (95%).")
+        else:
+            note = (f"Sorted by strength of correlation (|r|). Gold line = linear trend. "
+                    f"Showing {shown} of {total} relations.")
+        if results.get('hidden'):
+            note += f" {results['hidden']} custom-factor vs. custom-factor pairs hidden."
+        adjustment = results.get('adjustment', 'None')
+        if adjustment == "Remove Slow Trends":
+            note += " Values are differences from each day's surrounding 15-day average."
+        elif adjustment == "Day-to-Day Change":
+            note += " Values are changes from the previous day."
+        return note
 
     def _display_relations(self, results):
         for frame in (self.chart_frame_tl, self.chart_frame_tr, self.chart_frame_bl, self.chart_frame_br):
             frame.grid_remove()
 
         sections = results.get('sections', [])
-        if not any(pairs for _, pairs in sections):
+        if not any(items for _, items in sections):
             self._show_error("Not enough overlapping data in this period to plot any relations.\n"
                              "Try a longer range (Month or Year).")
             return
@@ -839,31 +945,43 @@ class AnalyticsTab(ctk.CTkFrame):
         # Each plot gets about a quarter of the visible chart area: 2 columns, rows half as tall.
         self.charts_frame.update_idletasks()
         row_h = max(220, self.charts_frame.winfo_height() // 2 - 10)
-
-        shown = sum(len(p) for _, p in sections)
-        note = (f"Sorted by strength of correlation (|r|). Gold line = linear trend. "
-                f"Showing {shown} of {results.get('total', shown)} relations.")
-        if results.get('hidden'):
-            note += f" {results['hidden']} custom-factor vs. custom-factor pairs hidden."
+        note = self._relations_note(results, sum(len(p) for _, p in sections))
 
         cells = []
         row = 0
-        for title, pairs in sections:
-            if not pairs:
+        for title, items in sections:
+            if not items:
                 continue
             ctk.CTkLabel(scroll, text=title, font=ctk.CTkFont(size=16, weight="bold")).grid(
                 row=row, column=0, columnspan=2, sticky="w", padx=10, pady=(12 if row else 4, 0))
             row += 1
             if row == 1:
-                ctk.CTkLabel(scroll, text=note, text_color="gray").grid(
+                # CTk scales wraplength by the display scaling, but winfo_width is already scaled.
+                scaling = ctk.ScalingTracker.get_widget_scaling(self) or 1
+                wrap = max(400, int((self.charts_frame.winfo_width() - 80) / scaling))
+                ctk.CTkLabel(scroll, text=note, text_color="gray", justify="left", anchor="w",
+                             wraplength=wrap).grid(
                     row=row, column=0, columnspan=2, sticky="w", padx=10, pady=(0, 4))
                 row += 1
-            for k, pair in enumerate(pairs):
+            for k, item in enumerate(items):
                 cell = tk.Frame(scroll, bg=BG_COLOR, height=row_h)
                 cell.grid(row=row + k // 2, column=k % 2, sticky="ew",
                           padx=(5, 4) if k % 2 == 0 else (4, 5), pady=4)
-                cells.append((cell, pair))
-            row += (len(pairs) + 1) // 2
+                cells.append((cell, item))
+            row += (len(items) + 1) // 2
+
+        def make_figure(item):
+            kind = item['kind']
+            if kind == 'scatter':
+                return pm.create_relation_scatter_plot(item['x'], item['y'], item['xlabel'],
+                                                       item['ylabel'], item['r'])
+            if kind == 'ccf':
+                return pm.create_lag_correlation_plot(
+                    item['lags'], item['rs'], item['ns'],
+                    f"{item['ylabel']} vs. earlier {item['xlabel']}",
+                    f"Days {item['xlabel']} comes before {item['ylabel']}")
+            return pm.create_lag_correlation_plot(item['lags'], item['rs'], item['ns'],
+                                                  f"{item['label']}: autocorrelation", "Days earlier")
 
         # Draw the charts a few at a time so the window stays responsive while they load.
         token = self._bg_compute_token
@@ -871,13 +989,11 @@ class AnalyticsTab(ctk.CTkFrame):
         def render_batch(start=0, batch=4):
             if self._bg_compute_token != token:
                 return  # the user moved on; these frames are gone or about to be
-            for cell, pair in cells[start:start + batch]:
+            for cell, item in cells[start:start + batch]:
                 try:
                     if not cell.winfo_exists():
                         return
-                    fig = pm.create_relation_scatter_plot(pair['x'], pair['y'], pair['xlabel'],
-                                                          pair['ylabel'], pair['r'])
-                    pm.embed_figure_in_frame(fig, cell)
+                    pm.embed_figure_in_frame(make_figure(item), cell)
                 except Exception:
                     pass
             if start + batch < len(cells):
