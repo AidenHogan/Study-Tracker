@@ -25,8 +25,8 @@ class AnalyticsTab(ctk.CTkFrame):
 
         # --- State Variables ---
         self.page = 0
-        # Increase to 5 pages: Overview, Health Correlation, Numerical Stats, Modeling, ActivityWatch
-        self.max_pages = 5
+        # Pages: Overview, Health Correlation, Numerical Stats, Modeling, ActivityWatch, Relations
+        self.max_pages = 6
         self.view_mode = ctk.StringVar(value="Week")
         self.end_date = date.today()
         self.analysis_method = ctk.StringVar(value="Strict")
@@ -417,7 +417,10 @@ class AnalyticsTab(ctk.CTkFrame):
                 elif page == 4:
                     result['kind'] = 'aw'
                     result['payload'] = self._prepare_aw_page(start_date, end_date, where_clause, params)
-                    
+                elif page == 5:
+                    result['kind'] = 'relations'
+                    result['payload'] = self._prepare_relations_page(start_date, end_date, where_clause, params)
+
             except Exception as e:
                 result['error'] = str(e)
             return result
@@ -440,6 +443,7 @@ class AnalyticsTab(ctk.CTkFrame):
                  elif kind == 'health': self._display_health(payload)
                  elif kind == 'stats': self._display_stats(payload)
                  elif kind == 'aw': self._display_aw(payload)
+                 elif kind == 'relations': self._display_relations(payload)
                  elif kind == 'modeling':
                      subkind = result.get('subkind')
                      if subkind == 'ccf':
@@ -734,6 +738,152 @@ class AnalyticsTab(ctk.CTkFrame):
         f2 = tk.Frame(scroll, bg=BG_COLOR, height=250)
         f2.pack(fill="x", expand=False, pady=5)
         pm.embed_figure_in_frame(fig_br_timeline, f2)
+
+    # --- Page 6: Relations (scatter plots of the daily health/activity data used on page 4) ---
+
+    # Columns from correlation_engine.prepare_daily_features, with display labels.
+    # Seconds-based sleep columns are shown in hours.
+    RELATION_FEATURES = [
+        ('total_study_minutes', 'Study Minutes'),
+        ('sleep_duration_hours', 'Sleep (Hours)'),
+        ('sleep_score', 'Sleep Score'),
+        ('deep_sleep_hours', 'Deep Sleep (Hours)'),
+        ('rem_sleep_hours', 'REM Sleep (Hours)'),
+        ('avg_stress', 'Avg Stress'),
+        ('body_battery', 'Body Battery'),
+        ('body_battery_high', 'Body Battery High'),
+        ('resting_hr', 'Resting HR (bpm)'),
+        ('hrv_last_night', 'HRV Last Night (ms)'),
+        ('pulse_ox', 'Pulse Ox (%)'),
+        ('respiration', 'Respiration (brpm)'),
+        ('skin_temp_deviation', 'Skin Temp Deviation'),
+        ('vo2_max', 'VO2 Max'),
+        ('steps', 'Steps'),
+        ('intensity_minutes', 'Intensity Minutes'),
+        ('active_calories', 'Active Calories'),
+        ('hydration_ml', 'Hydration (ml)'),
+        ('running_minutes', 'Running Minutes'),
+        ('total_activity_minutes', 'Activity Minutes'),
+        ('activity_count', 'Activity Count'),
+        ('distance', 'Activity Distance'),
+        ('breathwork_sessions', 'Breathwork Sessions'),
+    ]
+    RELATION_MIN_POINTS = 3
+    RELATION_MAX_PLOTS = 120
+
+    def _prepare_relations_page(self, start_date, end_date, where_clause, params):
+        """Build every scatter pair worth showing. Runs in the background thread."""
+        import numpy as np
+        df = correlation_engine.prepare_daily_features(start_date, end_date, where_clause, params)
+        for src, dst in (('deep_sleep_seconds', 'deep_sleep_hours'), ('rem_sleep_seconds', 'rem_sleep_hours')):
+            if src in df.columns:
+                df[dst] = pd.to_numeric(df[src], errors='coerce') / 3600.0
+
+        features = list(self.RELATION_FEATURES)
+        for col in df.columns:
+            if col.startswith('factor_'):
+                features.append((col, col[len('factor_'):].replace('_', ' ').title()))
+
+        # Keep only columns with enough values that actually vary (a constant has no relation).
+        usable = []
+        for col, label in features:
+            if col not in df.columns:
+                continue
+            s = pd.to_numeric(df[col], errors='coerce')
+            if s.notna().sum() >= self.RELATION_MIN_POINTS and s.nunique(dropna=True) > 1:
+                usable.append((col, label, s))
+
+        study_pairs, other_pairs = [], []
+        hidden = 0
+        for i in range(len(usable)):
+            for j in range(i + 1, len(usable)):
+                x_col, x_label, xs = usable[j]
+                y_col, y_label, ys = usable[i]
+                # Two custom factors correlate because of when you logged them (e.g. supplements
+                # taken together), not because one affects the other: skip those pairs.
+                if x_col.startswith('factor_') and y_col.startswith('factor_'):
+                    hidden += 1
+                    continue
+                both = pd.concat([xs, ys], axis=1, keys=['x', 'y']).dropna()
+                if len(both) < self.RELATION_MIN_POINTS or both['x'].nunique() < 2 or both['y'].nunique() < 2:
+                    continue
+                r = float(np.corrcoef(both['x'], both['y'])[0, 1])
+                pair = {'x': both['x'].to_numpy(), 'y': both['y'].to_numpy(),
+                        'xlabel': x_label, 'ylabel': y_label, 'r': r}
+                # Study minutes is always first in the feature list, so it lands on the y axis.
+                (study_pairs if y_col == 'total_study_minutes' else other_pairs).append(pair)
+
+        key = lambda p: -abs(p['r']) if np.isfinite(p['r']) else 0
+        study_pairs.sort(key=key)
+        other_pairs.sort(key=key)
+        total = len(study_pairs) + len(other_pairs)
+        other_pairs = other_pairs[:max(0, self.RELATION_MAX_PLOTS - len(study_pairs))]
+        return {'sections': [('Study Time vs. Health & Activity', study_pairs),
+                             ('Health & Activity Relations', other_pairs)],
+                'total': total, 'hidden': hidden}
+
+    def _display_relations(self, results):
+        for frame in (self.chart_frame_tl, self.chart_frame_tr, self.chart_frame_bl, self.chart_frame_br):
+            frame.grid_remove()
+
+        sections = results.get('sections', [])
+        if not any(pairs for _, pairs in sections):
+            self._show_error("Not enough overlapping data in this period to plot any relations.\n"
+                             "Try a longer range (Month or Year).")
+            return
+
+        scroll = ctk.CTkScrollableFrame(self.charts_frame, fg_color="transparent")
+        scroll.grid(row=0, column=0, columnspan=2, rowspan=2, sticky="nsew")
+        scroll.grid_columnconfigure((0, 1), weight=1, uniform="rel")
+
+        # Each plot gets about a quarter of the visible chart area: 2 columns, rows half as tall.
+        self.charts_frame.update_idletasks()
+        row_h = max(220, self.charts_frame.winfo_height() // 2 - 10)
+
+        shown = sum(len(p) for _, p in sections)
+        note = (f"Sorted by strength of correlation (|r|). Gold line = linear trend. "
+                f"Showing {shown} of {results.get('total', shown)} relations.")
+        if results.get('hidden'):
+            note += f" {results['hidden']} custom-factor vs. custom-factor pairs hidden."
+
+        cells = []
+        row = 0
+        for title, pairs in sections:
+            if not pairs:
+                continue
+            ctk.CTkLabel(scroll, text=title, font=ctk.CTkFont(size=16, weight="bold")).grid(
+                row=row, column=0, columnspan=2, sticky="w", padx=10, pady=(12 if row else 4, 0))
+            row += 1
+            if row == 1:
+                ctk.CTkLabel(scroll, text=note, text_color="gray").grid(
+                    row=row, column=0, columnspan=2, sticky="w", padx=10, pady=(0, 4))
+                row += 1
+            for k, pair in enumerate(pairs):
+                cell = tk.Frame(scroll, bg=BG_COLOR, height=row_h)
+                cell.grid(row=row + k // 2, column=k % 2, sticky="ew",
+                          padx=(5, 4) if k % 2 == 0 else (4, 5), pady=4)
+                cells.append((cell, pair))
+            row += (len(pairs) + 1) // 2
+
+        # Draw the charts a few at a time so the window stays responsive while they load.
+        token = self._bg_compute_token
+
+        def render_batch(start=0, batch=4):
+            if self._bg_compute_token != token:
+                return  # the user moved on; these frames are gone or about to be
+            for cell, pair in cells[start:start + batch]:
+                try:
+                    if not cell.winfo_exists():
+                        return
+                    fig = pm.create_relation_scatter_plot(pair['x'], pair['y'], pair['xlabel'],
+                                                          pair['ylabel'], pair['r'])
+                    pm.embed_figure_in_frame(fig, cell)
+                except Exception:
+                    pass
+            if start + batch < len(cells):
+                self.after(15, render_batch, start + batch, batch)
+
+        render_batch()
 
     def _render_modeling_page(self, start_date, end_date, where_clause, params):
         # Robustly attempt to set background on the four chart containers. We've seen sporadic

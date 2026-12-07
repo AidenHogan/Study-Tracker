@@ -402,6 +402,51 @@ def create_correlation_scatter_plot(df, x_col, y_col, title, xlabel, ylabel):
     return fig
 
 
+def create_relation_scatter_plot(x, y, xlabel, ylabel, r=None):
+    """Scatter of two aligned numeric series with a least-squares trend line.
+
+    `x` and `y` must already be cleaned of NaNs and aligned. The title shows the
+    Pearson r and number of days so relations can be compared at a glance.
+    """
+    n = len(x)
+    title = f"{ylabel} vs. {xlabel}"
+    fig, ax = _setup_base_chart(title, xlabel=xlabel, ylabel=ylabel)
+    ax.title.set_fontsize(10)
+    ax.xaxis.label.set_fontsize(9)
+    ax.yaxis.label.set_fontsize(9)
+    ax.tick_params(labelsize=8)
+    if n == 0:
+        ax.text(0.5, 0.5, "Not enough overlapping data to plot",
+                horizontalalignment='center', verticalalignment='center',
+                transform=ax.transAxes, color=TEXT_COLOR)
+        return fig
+
+    xa = np.asarray(x, dtype=float)
+    ya = np.asarray(y, dtype=float)
+    # Discrete x values (e.g. a 0/1 custom factor) stack hundreds of days onto a few columns,
+    # so spread them sideways a little; the trend line and r still use the exact values.
+    x_plot = xa
+    uniq = np.unique(xa)
+    if 1 < len(uniq) <= 6:
+        gap = np.min(np.diff(uniq))
+        rng = np.random.default_rng(0)  # fixed seed: the plot looks the same on every refresh
+        x_plot = xa + rng.uniform(-0.15, 0.15, size=n) * gap
+        ax.set_xticks(uniq)
+    ax.scatter(x_plot, ya, s=14, alpha=0.45, color=SKY_BLUE, edgecolors='none')
+    if n >= 3 and np.ptp(xa) > 0:
+        try:
+            slope, intercept = np.polyfit(xa, ya, 1)
+            xs = np.array([xa.min(), xa.max()])
+            ax.plot(xs, slope * xs + intercept, color=GOLD, linewidth=1.5, alpha=0.9)
+        except Exception:
+            pass
+    if r is not None and np.isfinite(r):
+        ax.text(0.02, 0.97, f"r = {r:+.2f}   n = {n}", transform=ax.transAxes,
+                ha='left', va='top', fontsize=9, color=TEXT_COLOR,
+                bbox=dict(boxstyle='round,pad=0.25', facecolor=BG_COLOR, edgecolor='none', alpha=0.8))
+    return fig
+
+
 def create_trends_chart(df, time_range):
     """Study minutes per day alongside the sleep that came *before* that day.
 
